@@ -144,8 +144,3 @@ CREATE TABLE IF NOT EXISTS cart_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_cart_user ON cart_items (user_id);
-
-
--- =============================================================
--- Selesai. Semua tabel dan index sudah siap.
--- =============================================================
