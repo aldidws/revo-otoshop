@@ -4,7 +4,16 @@ const express = require("express");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const cors = require("cors");
+const crypto = require("crypto");
+const midtransClient = require("midtrans-client");
 const pool = require("./db");
+
+// Midtrans Snap client (for creating payment tokens)
+const snap = new midtransClient.Snap({
+  isProduction: false,
+  serverKey: process.env.MIDTRANS_SERVER_KEY,
+  clientKey: process.env.MIDTRANS_CLIENT_KEY,
+});
 
 const app = express();
 
@@ -1795,6 +1804,240 @@ app.delete("/cart", authenticate, async (req, res) => {
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: "A server error occurred" });
+  }
+});
+
+/* ======================= PAYMENTS ======================= */
+
+// POST /payments/token/:orderId
+// Generate a Midtrans Snap token for an order.
+// Customer can call this after placing an order to get the payment popup token.
+app.post("/payments/token/:orderId", authenticate, async (req, res) => {
+  try {
+    const orderId = Number(req.params.orderId);
+    if (!Number.isInteger(orderId) || orderId < 1) {
+      return res.status(400).json({ message: "Invalid order ID" });
+    }
+
+    // Fetch order — customer can only pay their own order
+    const orderResult = await pool.query(
+      `SELECT o.id, o.order_number, o.user_id, o.status, o.total,
+              o.recipient_name, o.recipient_phone,
+              o.snap_token, o.payment_url
+       FROM orders o
+       WHERE o.id = $1`,
+      [orderId],
+    );
+
+    if (!orderResult.rowCount) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+
+    const order = orderResult.rows[0];
+
+    if (req.user.role !== "admin" && Number(order.user_id) !== Number(req.user.id)) {
+      return res.status(403).json({ message: "Access denied" });
+    }
+
+    if (order.status !== "pending") {
+      return res.status(400).json({
+        message: `Order is already ${order.status} and cannot be paid`,
+      });
+    }
+
+    // Reuse existing token if still valid
+    if (order.snap_token) {
+      return res.json({
+        token: order.snap_token,
+        payment_url: order.payment_url,
+      });
+    }
+
+    // Fetch order items for Midtrans item_details
+    const itemsResult = await pool.query(
+      `SELECT product_name, product_sku, unit_price, quantity, line_total
+       FROM order_items WHERE order_id = $1 ORDER BY id ASC`,
+      [orderId],
+    );
+
+    // Fetch user email
+    const userResult = await pool.query(
+      `SELECT name, email FROM users WHERE id = $1`,
+      [order.user_id],
+    );
+    const user = userResult.rows[0];
+
+    const itemDetails = itemsResult.rows.map((item) => ({
+      id: item.product_sku,
+      name: item.product_name.substring(0, 50),
+      price: Math.round(Number(item.unit_price)),
+      quantity: item.quantity,
+    }));
+
+    // Add shipping cost as a line item if > 0
+    const shippingCost = await pool.query(
+      `SELECT shipping_cost, discount FROM orders WHERE id = $1`,
+      [orderId],
+    );
+    const shipping = Number(shippingCost.rows[0].shipping_cost);
+    const discount = Number(shippingCost.rows[0].discount);
+
+    if (shipping > 0) {
+      itemDetails.push({
+        id: "SHIPPING",
+        name: "Shipping Cost",
+        price: Math.round(shipping),
+        quantity: 1,
+      });
+    }
+    if (discount > 0) {
+      itemDetails.push({
+        id: "DISCOUNT",
+        name: "Discount",
+        price: -Math.round(discount),
+        quantity: 1,
+      });
+    }
+
+    const parameter = {
+      transaction_details: {
+        order_id: order.order_number,
+        gross_amount: Math.round(Number(order.total)),
+      },
+      item_details: itemDetails,
+      customer_details: {
+        first_name: user.name,
+        email: user.email,
+        phone: order.recipient_phone,
+        shipping_address: {
+          first_name: order.recipient_name,
+          phone: order.recipient_phone,
+        },
+      },
+      callbacks: {
+        finish: `${process.env.FRONTEND_URL}/orders/${orderId}`,
+        error: `${process.env.FRONTEND_URL}/orders/${orderId}`,
+        pending: `${process.env.FRONTEND_URL}/orders/${orderId}`,
+      },
+    };
+
+    const snapResponse = await snap.createTransaction(parameter);
+
+    // Persist token so we can reuse it and show it in order detail
+    await pool.query(
+      `UPDATE orders SET snap_token = $1, payment_url = $2 WHERE id = $3`,
+      [snapResponse.token, snapResponse.redirect_url, orderId],
+    );
+
+    return res.json({
+      token: snapResponse.token,
+      payment_url: snapResponse.redirect_url,
+    });
+  } catch (error) {
+    console.error("Midtrans token error:", error);
+    res.status(500).json({ message: "Failed to create payment token" });
+  }
+});
+
+// POST /payments/notification
+// Midtrans webhook — called by Midtrans server when payment status changes.
+// Must be publicly accessible (no auth header from Midtrans).
+app.post("/payments/notification", async (req, res) => {
+  try {
+    const notification = req.body;
+
+    // Verify signature key to ensure the notification is from Midtrans
+    const {
+      order_id,
+      status_code,
+      gross_amount,
+      signature_key,
+      transaction_status,
+      fraud_status,
+      payment_type,
+    } = notification;
+
+    const expectedSignature = crypto
+      .createHash("sha512")
+      .update(`${order_id}${status_code}${gross_amount}${process.env.MIDTRANS_SERVER_KEY}`)
+      .digest("hex");
+
+    if (signature_key !== expectedSignature) {
+      return res.status(403).json({ message: "Invalid signature" });
+    }
+
+    // Map Midtrans transaction_status → our order status
+    let newStatus = null;
+    if (transaction_status === "capture" || transaction_status === "settlement") {
+      if (fraud_status === "accept" || payment_type === "bank_transfer") {
+        newStatus = "paid";
+      }
+    } else if (transaction_status === "pending") {
+      newStatus = "pending";
+    } else if (
+      transaction_status === "deny" ||
+      transaction_status === "cancel" ||
+      transaction_status === "expire"
+    ) {
+      newStatus = "cancelled";
+    }
+
+    if (newStatus && newStatus !== "pending") {
+      await pool.query(
+        `UPDATE orders
+         SET status = $1, updated_at = now()
+         WHERE order_number = $2 AND status NOT IN ('shipped', 'delivered', 'cancelled')`,
+        [newStatus, order_id],
+      );
+    }
+
+    // Always respond 200 so Midtrans stops retrying
+    res.status(200).json({ message: "OK" });
+  } catch (error) {
+    console.error("Midtrans notification error:", error);
+    res.status(500).json({ message: "A server error occurred" });
+  }
+});
+
+// GET /payments/status/:orderId
+// Check payment status directly from Midtrans (admin or order owner).
+app.get("/payments/status/:orderId", authenticate, async (req, res) => {
+  try {
+    const orderId = Number(req.params.orderId);
+    if (!Number.isInteger(orderId) || orderId < 1) {
+      return res.status(400).json({ message: "Invalid order ID" });
+    }
+
+    const orderResult = await pool.query(
+      `SELECT id, order_number, user_id, status FROM orders WHERE id = $1`,
+      [orderId],
+    );
+
+    if (!orderResult.rowCount) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+
+    const order = orderResult.rows[0];
+
+    if (req.user.role !== "admin" && Number(order.user_id) !== Number(req.user.id)) {
+      return res.status(403).json({ message: "Access denied" });
+    }
+
+    const core = new midtransClient.CoreApi({
+      isProduction: false,
+      serverKey: process.env.MIDTRANS_SERVER_KEY,
+    });
+
+    const statusResponse = await core.transaction.status(order.order_number);
+
+    res.json({ payment_status: statusResponse });
+  } catch (error) {
+    // Midtrans returns 404 if the transaction has never been created
+    if (error.ApiResponse?.status_code === "404") {
+      return res.json({ payment_status: null, message: "No payment initiated yet" });
+    }
+    console.error("Midtrans status error:", error);
+    res.status(500).json({ message: "Failed to fetch payment status" });
   }
 });
 

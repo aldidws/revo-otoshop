@@ -103,6 +103,8 @@ CREATE TABLE IF NOT EXISTS orders (
   shipping_province    text           NOT NULL,
   shipping_postal_code text           NOT NULL,
   customer_note        text,
+  snap_token           text,
+  payment_url          text,
   created_at           timestamptz    NOT NULL DEFAULT now(),
   updated_at           timestamptz    NOT NULL DEFAULT now()
 );
