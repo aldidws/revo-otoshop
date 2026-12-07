@@ -6,7 +6,25 @@ const jwt = require("jsonwebtoken");
 const cors = require("cors");
 const crypto = require("crypto");
 const midtransClient = require("midtrans-client");
+const cloudinary = require("cloudinary").v2;
+const { CloudinaryStorage } = require("multer-storage-cloudinary");
+const multer = require("multer");
 const pool = require("./db");
+
+// Cloudinary is auto-configured from CLOUDINARY_URL env variable
+const storage = new CloudinaryStorage({
+  cloudinary,
+  params: {
+    folder: "revo-otoshop/products",
+    allowed_formats: ["jpg", "jpeg", "png", "webp"],
+    transformation: [{ width: 1200, height: 1200, crop: "limit", quality: "auto" }],
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB max
+});
 
 // Midtrans Snap client (for creating payment tokens)
 const snap = new midtransClient.Snap({
@@ -1804,6 +1822,56 @@ app.delete("/cart", authenticate, async (req, res) => {
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: "A server error occurred" });
+  }
+});
+
+/* ======================= UPLOADS ======================= */
+
+// POST /upload/product-image (admin only)
+// Upload a product image to Cloudinary, returns the secure URL.
+// Accepts multipart/form-data with field name "image".
+app.post(
+  "/upload/product-image",
+  authenticate,
+  adminOnly,
+  (req, res, next) => {
+    upload.single("image")(req, res, (err) => {
+      if (err instanceof multer.MulterError) {
+        if (err.code === "LIMIT_FILE_SIZE") {
+          return res.status(400).json({ message: "File too large. Max 5MB." });
+        }
+        return res.status(400).json({ message: err.message });
+      }
+      if (err) {
+        return res.status(400).json({ message: err.message });
+      }
+      next();
+    });
+  },
+  (req, res) => {
+    if (!req.file) {
+      return res.status(400).json({ message: "No image file provided" });
+    }
+    res.json({
+      url: req.file.path,         // secure Cloudinary URL
+      public_id: req.file.filename,
+    });
+  },
+);
+
+// DELETE /upload/product-image (admin only)
+// Delete an image from Cloudinary by public_id.
+app.delete("/upload/product-image", authenticate, adminOnly, async (req, res) => {
+  try {
+    const { public_id } = req.body ?? {};
+    if (typeof public_id !== "string" || !public_id.trim()) {
+      return res.status(400).json({ message: "public_id is required" });
+    }
+    await cloudinary.uploader.destroy(public_id.trim());
+    res.json({ message: "Image deleted" });
+  } catch (error) {
+    console.error("Cloudinary delete error:", error);
+    res.status(500).json({ message: "Failed to delete image" });
   }
 });
 
