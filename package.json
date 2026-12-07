@@ -6,7 +6,8 @@
   "license": "ISC",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "test": "node --test tests/critical.test.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
@@ -17,7 +18,7 @@
     "jsonwebtoken": "^9.0.3",
     "midtrans-client": "^1.4.3",
     "multer": "^2.5.0",
-    "multer-storage-cloudinary": "^4.0.0",
+    "multer-storage-cloudinary": "4.0.0",
     "pg": "^8.23.1"
   }
 }

@@ -1072,12 +1072,19 @@ app.delete("/products/:id", authenticate, adminOnly, async (req, res) => {
 /* ======================= ORDERS ======================= */
 
 // Generate a unique order number, e.g. ORD-20261009-AB12CD
+// Date is formatted in Asia/Jakarta (WIB, UTC+7) so late-night orders get the
+// correct local date instead of the UTC date from the server's system clock.
 function generateOrderNumber() {
-  const d = new Date();
-  const ymd =
-    d.getFullYear().toString() +
-    String(d.getMonth() + 1).padStart(2, "0") +
-    String(d.getDate()).padStart(2, "0");
+  const parts = new Intl.DateTimeFormat("id-ID", {
+    timeZone: "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const year = parts.find((p) => p.type === "year").value;
+  const month = parts.find((p) => p.type === "month").value;
+  const day = parts.find((p) => p.type === "day").value;
+  const ymd = `${year}${month}${day}`;
   const rand = Math.random().toString(36).slice(2, 8).toUpperCase();
   return `ORD-${ymd}-${rand}`;
 }
@@ -1384,12 +1391,27 @@ app.post("/orders", authenticate, async (req, res) => {
       }
     }
 
-    const { order, items: createdItems } = await createOrderFromQuantities(
-      client,
-      req.user.id,
-      quantityByProduct,
-      parsedShipping,
-    );
+    // Retry up to 3 times on order_number unique constraint collision (23505).
+    let order, createdItems;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await client.query("SAVEPOINT order_attempt");
+      try {
+        ({ order, items: createdItems } = await createOrderFromQuantities(
+          client,
+          req.user.id,
+          quantityByProduct,
+          parsedShipping,
+        ));
+        break; // success — exit retry loop
+      } catch (innerErr) {
+        if (innerErr.code === "23505" && attempt < 3) {
+          // order_number collision — roll back to savepoint and retry with a new number
+          await client.query("ROLLBACK TO SAVEPOINT order_attempt");
+          continue;
+        }
+        throw innerErr;
+      }
+    }
 
     // Clear the user's cart within the same transaction when ordering from it.
     if (fromCart) {
@@ -1408,11 +1430,6 @@ app.post("/orders", authenticate, async (req, res) => {
     await client.query("ROLLBACK").catch(() => {});
     if (error instanceof OrderError) {
       return res.status(error.status).json({ message: error.message });
-    }
-    if (error.code === "23505") {
-      return res
-        .status(409)
-        .json({ message: "Order number conflict, please try again" });
     }
     console.error(error);
     res.status(500).json({ message: "A server error occurred" });
@@ -1646,44 +1663,58 @@ app.post("/cart/items", authenticate, async (req, res) => {
       return res.status(400).json({ message: "Invalid quantity" });
     }
 
-    const productResult = await pool.query(
-      `SELECT id, name, stock, is_active FROM products WHERE id = $1`,
-      [productId],
-    );
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
 
-    if (!productResult.rowCount) {
-      return res.status(404).json({ message: "Product not found" });
+      // Lock the product row so the stock check and upsert are atomic
+      const productResult = await client.query(
+        `SELECT id, name, stock, is_active FROM products WHERE id = $1 FOR UPDATE`,
+        [productId],
+      );
+
+      if (!productResult.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ message: "Product not found" });
+      }
+
+      const product = productResult.rows[0];
+      if (!product.is_active) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ message: "Product is not available" });
+      }
+
+      const existingResult = await client.query(
+        `SELECT quantity FROM cart_items WHERE user_id = $1 AND product_id = $2`,
+        [req.user.id, productId],
+      );
+      const existingQuantity = existingResult.rowCount
+        ? existingResult.rows[0].quantity
+        : 0;
+
+      if (existingQuantity + quantity > product.stock) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          message: "Requested quantity exceeds available stock",
+        });
+      }
+
+      await client.query(
+        `INSERT INTO cart_items (user_id, product_id, quantity)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (user_id, product_id)
+         DO UPDATE SET quantity = cart_items.quantity + EXCLUDED.quantity,
+                       updated_at = now()`,
+        [req.user.id, productId, quantity],
+      );
+
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
-
-    const product = productResult.rows[0];
-    if (!product.is_active) {
-      return res.status(409).json({ message: "Product is not available" });
-    }
-
-    // Check the prospective resulting quantity against stock BEFORE mutating,
-    // so no rollback is needed on the pool connection.
-    const existingResult = await pool.query(
-      `SELECT quantity FROM cart_items WHERE user_id = $1 AND product_id = $2`,
-      [req.user.id, productId],
-    );
-    const existingQuantity = existingResult.rowCount
-      ? existingResult.rows[0].quantity
-      : 0;
-
-    if (existingQuantity + quantity > product.stock) {
-      return res.status(409).json({
-        message: "Requested quantity exceeds available stock",
-      });
-    }
-
-    await pool.query(
-      `INSERT INTO cart_items (user_id, product_id, quantity)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (user_id, product_id)
-       DO UPDATE SET quantity = cart_items.quantity + EXCLUDED.quantity,
-                     updated_at = now()`,
-      [req.user.id, productId, quantity],
-    );
 
     res.json(await getCartResponse(req.user.id));
   } catch (error) {
@@ -1705,31 +1736,47 @@ app.patch("/cart/items/:productId", authenticate, async (req, res) => {
       return res.status(400).json({ message: "Invalid quantity" });
     }
 
-    const lineResult = await pool.query(
-      `SELECT quantity FROM cart_items WHERE user_id = $1 AND product_id = $2`,
-      [req.user.id, productId],
-    );
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
 
-    if (!lineResult.rowCount) {
-      return res.status(404).json({ message: "Item not in cart" });
+      // Lock the product row so the stock check and update are atomic
+      const stockResult = await client.query(
+        `SELECT stock FROM products WHERE id = $1 FOR UPDATE`,
+        [productId],
+      );
+
+      const lineResult = await client.query(
+        `SELECT quantity FROM cart_items WHERE user_id = $1 AND product_id = $2`,
+        [req.user.id, productId],
+      );
+
+      if (!lineResult.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ message: "Item not in cart" });
+      }
+
+      const stock = stockResult.rowCount ? stockResult.rows[0].stock : 0;
+      if (quantity > stock) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          message: "Requested quantity exceeds available stock",
+        });
+      }
+
+      await client.query(
+        `UPDATE cart_items SET quantity = $1, updated_at = now()
+         WHERE user_id = $2 AND product_id = $3`,
+        [quantity, req.user.id, productId],
+      );
+
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
-
-    const stockResult = await pool.query(
-      `SELECT stock FROM products WHERE id = $1`,
-      [productId],
-    );
-    const stock = stockResult.rowCount ? stockResult.rows[0].stock : 0;
-    if (quantity > stock) {
-      return res.status(409).json({
-        message: "Requested quantity exceeds available stock",
-      });
-    }
-
-    await pool.query(
-      `UPDATE cart_items SET quantity = $1, updated_at = now()
-       WHERE user_id = $2 AND product_id = $3`,
-      [quantity, req.user.id, productId],
-    );
 
     res.json(await getCartResponse(req.user.id));
   } catch (error) {
@@ -1849,7 +1896,8 @@ app.post("/payments/token/:orderId", authenticate, async (req, res) => {
     const orderResult = await pool.query(
       `SELECT o.id, o.order_number, o.user_id, o.status, o.total,
               o.recipient_name, o.recipient_phone,
-              o.snap_token, o.payment_url
+              o.snap_token, o.payment_url,
+              o.shipping_cost, o.discount
        FROM orders o
        WHERE o.id = $1`,
       [orderId],
@@ -1904,12 +1952,8 @@ app.post("/payments/token/:orderId", authenticate, async (req, res) => {
     }));
 
     // Add shipping cost as a line item if > 0
-    const shippingCost = await pool.query(
-      `SELECT shipping_cost, discount FROM orders WHERE id = $1`,
-      [orderId],
-    );
-    const shipping = Number(shippingCost.rows[0].shipping_cost);
-    const discount = Number(shippingCost.rows[0].discount);
+    const shipping = Number(order.shipping_cost);
+    const discount = Number(order.discount);
 
     if (shipping > 0) {
       itemDetails.push({
