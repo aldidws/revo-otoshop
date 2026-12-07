@@ -17,7 +17,9 @@ const storage = new CloudinaryStorage({
   params: {
     folder: "revo-otoshop/products",
     allowed_formats: ["jpg", "jpeg", "png", "webp"],
-    transformation: [{ width: 1200, height: 1200, crop: "limit", quality: "auto" }],
+    transformation: [
+      { width: 1200, height: 1200, crop: "limit", quality: "auto" },
+    ],
   },
 });
 
@@ -28,7 +30,7 @@ const upload = multer({
 
 // Midtrans Snap client (for creating payment tokens)
 const snap = new midtransClient.Snap({
-  isProduction: false,
+  isProduction: process.env.NODE_ENV === "production",
   serverKey: process.env.MIDTRANS_SERVER_KEY,
   clientKey: process.env.MIDTRANS_CLIENT_KEY,
 });
@@ -37,12 +39,9 @@ const app = express();
 
 app.use(
   cors({
-    origin: [
-      "http://localhost:3000",
-      "https://revo-otoshop.vercel.app",
-    ],
+    origin: ["http://localhost:3000", "https://revo-otoshop.vercel.app"],
     credentials: true,
-  })
+  }),
 );
 app.use(express.json());
 
@@ -258,8 +257,8 @@ app.get("/admin", authenticate, adminOnly, (req, res) => {
   res.json({ message: "Welcome, Admin!" });
 });
 
-// Admin dashboard summary (admin only)
-app.get("/admin/dashboard", authenticate, adminOnly, async (req, res) => {
+// Shared handler for both dashboard routes
+async function getDashboardData(req, res) {
   try {
     const [
       userCount,
@@ -318,69 +317,13 @@ app.get("/admin/dashboard", authenticate, adminOnly, async (req, res) => {
     console.error(error);
     res.status(500).json({ message: "A server error occurred" });
   }
-});
+}
+
+// Admin dashboard summary (admin only)
+app.get("/admin/dashboard", authenticate, adminOnly, getDashboardData);
 
 // DASHBOARD: admin summary (redirect target when an admin logs in)
-app.get("/dashboard", authenticate, adminOnly, async (req, res) => {
-  try {
-    const [
-      userCount,
-      categoryCount,
-      productCount,
-      orderStats,
-      ordersByStatus,
-      recentOrders,
-      lowStock,
-    ] = await Promise.all([
-      pool.query(`SELECT COUNT(*)::int AS total FROM users`),
-      pool.query(`SELECT COUNT(*)::int AS total FROM categories`),
-      pool.query(`SELECT COUNT(*)::int AS total FROM products`),
-      pool.query(
-        `SELECT COUNT(*)::int AS total_orders,
-                COALESCE(SUM(total), 0) AS total_revenue
-         FROM orders
-         WHERE status <> 'cancelled'`,
-      ),
-      pool.query(
-        `SELECT status, COUNT(*)::int AS total
-         FROM orders
-         GROUP BY status
-         ORDER BY status ASC`,
-      ),
-      pool.query(
-        `SELECT id, order_number, user_id, status, total, created_at
-         FROM orders
-         ORDER BY created_at DESC
-         LIMIT 5`,
-      ),
-      pool.query(
-        `SELECT id, sku, name, stock
-         FROM products
-         WHERE is_active = true AND stock <= 5
-         ORDER BY stock ASC
-         LIMIT 10`,
-      ),
-    ]);
-
-    res.json({
-      message: "Welcome to the admin dashboard",
-      admin: { id: req.user.id, role: req.user.role },
-      summary: {
-        users: userCount.rows[0].total,
-        categories: categoryCount.rows[0].total,
-        products: productCount.rows[0].total,
-        orders: orderStats.rows[0].total_orders,
-        revenue: orderStats.rows[0].total_revenue,
-      },
-      orders_by_status: ordersByStatus.rows,
-      recent_orders: recentOrders.rows,
-      low_stock_products: lowStock.rows,
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "A server error occurred" });
-  }
-});
+app.get("/dashboard", authenticate, adminOnly, getDashboardData);
 
 // Build a slug from a name (e.g. "Engine Oil" -> "engine-oil")
 function slugify(text) {
@@ -399,7 +342,7 @@ function slugify(text) {
 // List categories (public). Defaults to active only; admin can use ?all=true
 app.get("/categories", async (req, res) => {
   try {
-    const showAll = req.query.all === "true";
+    const showAll = req.query.all === "true" && req.user?.role === "admin";
     const result = await pool.query(
       `SELECT id, name, slug, description, image_url, is_active, created_at
        FROM categories
@@ -592,7 +535,7 @@ app.get("/products", async (req, res) => {
     const params = [];
 
     // Show only active products by default
-    if (req.query.all !== "true") {
+    if (req.query.all !== "true" || req.user?.role !== "admin") {
       conditions.push(`p.is_active = true`);
     }
 
@@ -787,9 +730,12 @@ function validateProduct(body) {
       price,
       stock: Number.isInteger(stock) ? stock : 0,
       // undefined means "not supplied" — PUT handler will keep existing value
-      image_url: image_url !== undefined
-        ? (typeof image_url === "string" ? image_url : null)
-        : undefined,
+      image_url:
+        image_url !== undefined
+          ? typeof image_url === "string"
+            ? image_url
+            : null
+          : undefined,
       is_featured: typeof is_featured === "boolean" ? is_featured : false,
       is_active: typeof is_active === "boolean" ? is_active : true,
       category_id: categoryId,
@@ -828,7 +774,9 @@ app.post("/products", authenticate, adminOnly, async (req, res) => {
       if (!catResult.rowCount) {
         return res
           .status(400)
-          .json({ message: `Category "${value.category_name_lookup}" not found` });
+          .json({
+            message: `Category "${value.category_name_lookup}" not found`,
+          });
       }
       value.category_id = catResult.rows[0].id;
     }
@@ -863,10 +811,10 @@ app.post("/products", authenticate, adminOnly, async (req, res) => {
 
       // Insert fitments if provided
       if (rawFitments && rawFitments.length > 0) {
-        const brands  = rawFitments.map((f) => f.brand.trim());
-        const series  = rawFitments.map((f) => f.series?.trim()  ?? null);
-        const models  = rawFitments.map((f) => f.model?.trim()   ?? null);
-        const engines = rawFitments.map((f) => f.engine?.trim()  ?? null);
+        const brands = rawFitments.map((f) => f.brand.trim());
+        const series = rawFitments.map((f) => f.series?.trim() ?? null);
+        const models = rawFitments.map((f) => f.model?.trim() ?? null);
+        const engines = rawFitments.map((f) => f.engine?.trim() ?? null);
 
         await client.query(
           `INSERT INTO product_fitments (product_id, brand, series, model, engine)
@@ -908,7 +856,9 @@ app.post("/products", authenticate, adminOnly, async (req, res) => {
         [newId],
       );
 
-      res.status(201).json({ message: "Product created", product: created.rows[0] });
+      res
+        .status(201)
+        .json({ message: "Product created", product: created.rows[0] });
     } catch (err) {
       await client.query("ROLLBACK");
       throw err;
@@ -947,7 +897,9 @@ app.put("/products/:id", authenticate, adminOnly, async (req, res) => {
       if (!catResult.rowCount) {
         return res
           .status(400)
-          .json({ message: `Category "${value.category_name_lookup}" not found` });
+          .json({
+            message: `Category "${value.category_name_lookup}" not found`,
+          });
       }
       value.category_id = catResult.rows[0].id;
     }
@@ -1441,10 +1393,9 @@ app.post("/orders", authenticate, async (req, res) => {
 
     // Clear the user's cart within the same transaction when ordering from it.
     if (fromCart) {
-      await client.query(
-        `DELETE FROM cart_items WHERE user_id = $1`,
-        [req.user.id],
-      );
+      await client.query(`DELETE FROM cart_items WHERE user_id = $1`, [
+        req.user.id,
+      ]);
     }
 
     await client.query("COMMIT");
@@ -1475,8 +1426,8 @@ app.post("/orders", authenticate, async (req, res) => {
 // Runs inside the caller's transaction using an already-connected `client`.
 async function restoreOrderStock(client, orderId) {
   const itemsResult = await client.query(
-    `SELECT product_id, quantity FROM order_items WHERE order_id = $1`,
-    [orderId]
+    `SELECT product_id, quantity FROM order_items WHERE order_id = $1 AND product_id IS NOT NULL`,
+    [orderId],
   );
 
   if (!itemsResult.rowCount) return;
@@ -1485,13 +1436,13 @@ async function restoreOrderStock(client, orderId) {
   // Lock product rows so stock stays consistent under concurrent requests
   await client.query(
     `SELECT id FROM products WHERE id = ANY($1::bigint[]) FOR UPDATE`,
-    [productIds]
+    [productIds],
   );
 
   for (const item of itemsResult.rows) {
     await client.query(
       `UPDATE products SET stock = stock + $1, updated_at = now() WHERE id = $2`,
-      [item.quantity, item.product_id]
+      [item.quantity, item.product_id],
     );
   }
 }
@@ -1511,7 +1462,7 @@ app.patch("/orders/:id/cancel", authenticate, async (req, res) => {
 
     const orderResult = await client.query(
       `SELECT id, user_id, status FROM orders WHERE id = $1 FOR UPDATE`,
-      [id]
+      [id],
     );
 
     if (!orderResult.rowCount) {
@@ -1548,7 +1499,7 @@ app.patch("/orders/:id/cancel", authenticate, async (req, res) => {
                  shipping_address, shipping_city, shipping_province,
                  shipping_postal_code, customer_note,
                  created_at, updated_at`,
-      [id]
+      [id],
     );
 
     const itemsResult = await client.query(
@@ -1557,7 +1508,7 @@ app.patch("/orders/:id/cancel", authenticate, async (req, res) => {
        FROM order_items
        WHERE order_id = $1
        ORDER BY id ASC`,
-      [id]
+      [id],
     );
 
     await client.query("COMMIT");
@@ -1597,7 +1548,7 @@ app.patch("/orders/:id/status", authenticate, adminOnly, async (req, res) => {
 
     const currentResult = await client.query(
       `SELECT status FROM orders WHERE id = $1 FOR UPDATE`,
-      [id]
+      [id],
     );
 
     if (!currentResult.rowCount) {
@@ -1607,14 +1558,17 @@ app.patch("/orders/:id/status", authenticate, adminOnly, async (req, res) => {
 
     // Restore stock only when moving into "cancelled" from a non-cancelled
     // state; never double-restore an already-cancelled order.
-    if (status === "cancelled" && currentResult.rows[0].status !== "cancelled") {
+    if (
+      status === "cancelled" &&
+      currentResult.rows[0].status !== "cancelled"
+    ) {
       await restoreOrderStock(client, id);
     }
 
     const result = await client.query(
       `UPDATE orders SET status = $1, updated_at = now() WHERE id = $2
        RETURNING id, user_id, status, total, created_at`,
-      [status, id]
+      [status, id],
     );
 
     await client.query("COMMIT");
@@ -1644,7 +1598,7 @@ async function getCartResponse(userId) {
      JOIN products p ON p.id = ci.product_id
      WHERE ci.user_id = $1
      ORDER BY ci.id ASC`,
-    [userId]
+    [userId],
   );
 
   let subtotal = 0;
@@ -1694,7 +1648,7 @@ app.post("/cart/items", authenticate, async (req, res) => {
 
     const productResult = await pool.query(
       `SELECT id, name, stock, is_active FROM products WHERE id = $1`,
-      [productId]
+      [productId],
     );
 
     if (!productResult.rowCount) {
@@ -1710,7 +1664,7 @@ app.post("/cart/items", authenticate, async (req, res) => {
     // so no rollback is needed on the pool connection.
     const existingResult = await pool.query(
       `SELECT quantity FROM cart_items WHERE user_id = $1 AND product_id = $2`,
-      [req.user.id, productId]
+      [req.user.id, productId],
     );
     const existingQuantity = existingResult.rowCount
       ? existingResult.rows[0].quantity
@@ -1728,7 +1682,7 @@ app.post("/cart/items", authenticate, async (req, res) => {
        ON CONFLICT (user_id, product_id)
        DO UPDATE SET quantity = cart_items.quantity + EXCLUDED.quantity,
                      updated_at = now()`,
-      [req.user.id, productId, quantity]
+      [req.user.id, productId, quantity],
     );
 
     res.json(await getCartResponse(req.user.id));
@@ -1753,7 +1707,7 @@ app.patch("/cart/items/:productId", authenticate, async (req, res) => {
 
     const lineResult = await pool.query(
       `SELECT quantity FROM cart_items WHERE user_id = $1 AND product_id = $2`,
-      [req.user.id, productId]
+      [req.user.id, productId],
     );
 
     if (!lineResult.rowCount) {
@@ -1762,7 +1716,7 @@ app.patch("/cart/items/:productId", authenticate, async (req, res) => {
 
     const stockResult = await pool.query(
       `SELECT stock FROM products WHERE id = $1`,
-      [productId]
+      [productId],
     );
     const stock = stockResult.rowCount ? stockResult.rows[0].stock : 0;
     if (quantity > stock) {
@@ -1774,7 +1728,7 @@ app.patch("/cart/items/:productId", authenticate, async (req, res) => {
     await pool.query(
       `UPDATE cart_items SET quantity = $1, updated_at = now()
        WHERE user_id = $2 AND product_id = $3`,
-      [quantity, req.user.id, productId]
+      [quantity, req.user.id, productId],
     );
 
     res.json(await getCartResponse(req.user.id));
@@ -1796,7 +1750,7 @@ app.delete("/cart/items/:productId", authenticate, async (req, res) => {
       `DELETE FROM cart_items
        WHERE user_id = $1 AND product_id = $2
        RETURNING id`,
-      [req.user.id, productId]
+      [req.user.id, productId],
     );
 
     if (!result.rowCount) {
@@ -1813,10 +1767,9 @@ app.delete("/cart/items/:productId", authenticate, async (req, res) => {
 // Clear all items from the cart
 app.delete("/cart", authenticate, async (req, res) => {
   try {
-    await pool.query(
-      `DELETE FROM cart_items WHERE user_id = $1`,
-      [req.user.id]
-    );
+    await pool.query(`DELETE FROM cart_items WHERE user_id = $1`, [
+      req.user.id,
+    ]);
 
     res.json(await getCartResponse(req.user.id));
   } catch (error) {
@@ -1853,7 +1806,7 @@ app.post(
       return res.status(400).json({ message: "No image file provided" });
     }
     res.json({
-      url: req.file.path,         // secure Cloudinary URL
+      url: req.file.path, // secure Cloudinary URL
       public_id: req.file.filename,
     });
   },
@@ -1861,19 +1814,24 @@ app.post(
 
 // DELETE /upload/product-image (admin only)
 // Delete an image from Cloudinary by public_id.
-app.delete("/upload/product-image", authenticate, adminOnly, async (req, res) => {
-  try {
-    const { public_id } = req.body ?? {};
-    if (typeof public_id !== "string" || !public_id.trim()) {
-      return res.status(400).json({ message: "public_id is required" });
+app.delete(
+  "/upload/product-image",
+  authenticate,
+  adminOnly,
+  async (req, res) => {
+    try {
+      const { public_id } = req.body ?? {};
+      if (typeof public_id !== "string" || !public_id.trim()) {
+        return res.status(400).json({ message: "public_id is required" });
+      }
+      await cloudinary.uploader.destroy(public_id.trim());
+      res.json({ message: "Image deleted" });
+    } catch (error) {
+      console.error("Cloudinary delete error:", error);
+      res.status(500).json({ message: "Failed to delete image" });
     }
-    await cloudinary.uploader.destroy(public_id.trim());
-    res.json({ message: "Image deleted" });
-  } catch (error) {
-    console.error("Cloudinary delete error:", error);
-    res.status(500).json({ message: "Failed to delete image" });
-  }
-});
+  },
+);
 
 /* ======================= PAYMENTS ======================= */
 
@@ -1903,7 +1861,10 @@ app.post("/payments/token/:orderId", authenticate, async (req, res) => {
 
     const order = orderResult.rows[0];
 
-    if (req.user.role !== "admin" && Number(order.user_id) !== Number(req.user.id)) {
+    if (
+      req.user.role !== "admin" &&
+      Number(order.user_id) !== Number(req.user.id)
+    ) {
       return res.status(403).json({ message: "Access denied" });
     }
 
@@ -2027,7 +1988,9 @@ app.post("/payments/notification", async (req, res) => {
 
     const expectedSignature = crypto
       .createHash("sha512")
-      .update(`${order_id}${status_code}${gross_amount}${process.env.MIDTRANS_SERVER_KEY}`)
+      .update(
+        `${order_id}${status_code}${gross_amount}${process.env.MIDTRANS_SERVER_KEY}`,
+      )
       .digest("hex");
 
     if (signature_key !== expectedSignature) {
@@ -2036,7 +1999,10 @@ app.post("/payments/notification", async (req, res) => {
 
     // Map Midtrans transaction_status → our order status
     let newStatus = null;
-    if (transaction_status === "capture" || transaction_status === "settlement") {
+    if (
+      transaction_status === "capture" ||
+      transaction_status === "settlement"
+    ) {
       if (fraud_status === "accept" || payment_type === "bank_transfer") {
         newStatus = "paid";
       }
@@ -2051,12 +2017,44 @@ app.post("/payments/notification", async (req, res) => {
     }
 
     if (newStatus && newStatus !== "pending") {
-      await pool.query(
-        `UPDATE orders
-         SET status = $1, updated_at = now()
-         WHERE order_number = $2 AND status NOT IN ('shipped', 'delivered', 'cancelled')`,
-        [newStatus, order_id],
-      );
+      if (newStatus === "cancelled") {
+        // Look up the numeric order id from order_number
+        const orderLookup = await pool.query(
+          `SELECT id, status FROM orders WHERE order_number = $1`,
+          [order_id],
+        );
+
+        if (
+          orderLookup.rowCount &&
+          !["shipped", "delivered", "cancelled"].includes(orderLookup.rows[0].status)
+        ) {
+          const dbOrderId = orderLookup.rows[0].id;
+          const client = await pool.connect();
+          try {
+            await client.query("BEGIN");
+            await restoreOrderStock(client, dbOrderId);
+            await client.query(
+              `UPDATE orders
+               SET status = 'cancelled', updated_at = now()
+               WHERE id = $1`,
+              [dbOrderId],
+            );
+            await client.query("COMMIT");
+          } catch (txErr) {
+            await client.query("ROLLBACK").catch(() => {});
+            throw txErr;
+          } finally {
+            client.release();
+          }
+        }
+      } else {
+        await pool.query(
+          `UPDATE orders
+           SET status = $1, updated_at = now()
+           WHERE order_number = $2 AND status NOT IN ('shipped', 'delivered', 'cancelled')`,
+          [newStatus, order_id],
+        );
+      }
     }
 
     // Always respond 200 so Midtrans stops retrying
@@ -2087,12 +2085,15 @@ app.get("/payments/status/:orderId", authenticate, async (req, res) => {
 
     const order = orderResult.rows[0];
 
-    if (req.user.role !== "admin" && Number(order.user_id) !== Number(req.user.id)) {
+    if (
+      req.user.role !== "admin" &&
+      Number(order.user_id) !== Number(req.user.id)
+    ) {
       return res.status(403).json({ message: "Access denied" });
     }
 
     const core = new midtransClient.CoreApi({
-      isProduction: false,
+      isProduction: process.env.NODE_ENV === 'production',
       serverKey: process.env.MIDTRANS_SERVER_KEY,
     });
 
@@ -2102,7 +2103,10 @@ app.get("/payments/status/:orderId", authenticate, async (req, res) => {
   } catch (error) {
     // Midtrans returns 404 if the transaction has never been created
     if (error.ApiResponse?.status_code === "404") {
-      return res.json({ payment_status: null, message: "No payment initiated yet" });
+      return res.json({
+        payment_status: null,
+        message: "No payment initiated yet",
+      });
     }
     console.error("Midtrans status error:", error);
     res.status(500).json({ message: "Failed to fetch payment status" });
