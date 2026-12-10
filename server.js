@@ -2007,7 +2007,10 @@ app.post("/payments/token/:orderId", authenticate, async (req, res) => {
       payment_url: snapResponse.redirect_url,
     });
   } catch (error) {
-    console.error("Midtrans token error:", error);
+    console.error("Midtrans token error:", error.message || error);
+    if (error.code === "MIDTRANS_INVALID_KEY" || /api key/i.test(error.message || "")) {
+      return res.status(500).json({ message: "Payment gateway not configured. Contact support." });
+    }
     res.status(500).json({ message: "Failed to create payment token" });
   }
 });
